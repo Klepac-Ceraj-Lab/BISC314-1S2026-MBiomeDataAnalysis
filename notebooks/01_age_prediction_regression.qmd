@@ -1,0 +1,294 @@
+---
+title: "Notebook 1 — Multi-cohort age prediction"
+subtitle: "Regression from taxonomic metagenomic profiles"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    number-sections: true
+execute:
+  warning: false
+  message: false
+---
+
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(janitor)
+library(vegan)
+library(tidymodels)
+library(ranger)
+library(vip)
+library(broom)
+library(patchwork)
+
+source("../R/helpers.R")
+
+theme_set(theme_minimal(base_size = 13))
+set.seed(2026)
+```
+
+
+
+# Learning goals
+
+By the end of this notebook, you should be able to:
+
+- parse metadata and taxonomic profiles;
+- join sample metadata to microbial feature tables;
+- inspect age distributions across cohorts;
+- run simple one-line regression checks;
+- perform PCoA and PERMANOVA;
+- train baseline and machine-learning regression models;
+- interpret prediction performance across cohorts.
+
+# Biological problem
+
+Infant gut microbial communities change strongly with age. Here, we ask:
+
+> Can taxonomic profiles predict sample age across multiple cohorts?
+
+This is a regression problem because the outcome, `age_months`, is numeric.
+
+# 1. Load metadata and taxonomic profiles
+
+```{r}
+metadata <- read_metadata("../data/metadata.csv")
+taxa_raw <- read_taxa_table("../data/taxa_profiles.tsv")
+
+glimpse(metadata)
+glimpse(taxa_raw)
+```
+
+## Your turn
+
+Fill in the blanks to inspect the key metadata variables.
+
+```{r}
+# Exercise 1
+metadata |>
+  count(____)
+
+metadata |>
+  summarise(
+    n_samples = n(),
+    n_subjects = n_distinct(____),
+    min_age = min(____, na.rm = TRUE),
+    max_age = max(____, na.rm = TRUE)
+  )
+```
+
+# 2. Join metadata and microbial profiles
+
+```{r}
+model_df <- make_model_table(metadata, taxa_raw, taxon_col = "taxon")
+
+# Identify microbial feature columns.
+metadata_cols <- names(metadata)
+feature_cols <- setdiff(names(model_df), metadata_cols)
+
+length(feature_cols)
+model_df |> select(sample_id, cohort, age_months, all_of(feature_cols[1:3])) |> head()
+```
+
+# 3. Clean and transform features
+
+For teaching purposes, we will:
+
+1. keep features present in at least 10% of samples;
+2. apply a log transform;
+3. keep metadata columns unchanged.
+
+```{r}
+model_df_filtered <- prevalence_filter(
+  model_df,
+  feature_cols = feature_cols,
+  min_prevalence = 0.10
+)
+
+feature_cols_filtered <- setdiff(names(model_df_filtered), metadata_cols)
+
+model_df_log <- model_df_filtered |>
+  mutate(across(all_of(feature_cols_filtered), ~ log10(.x + 1e-6)))
+
+length(feature_cols_filtered)
+```
+
+## Your turn
+
+Change the prevalence threshold from 10% to 5%. How many features remain?
+
+```{r}
+model_df_filtered_05 <- prevalence_filter(
+  model_df,
+  feature_cols = ____,
+  min_prevalence = ____
+)
+
+length(setdiff(names(model_df_filtered_05), metadata_cols))
+```
+
+# 4. One-line statistics
+
+Before machine learning, ask simple questions.
+
+```{r}
+# Is age distributed differently across cohorts?
+summary(aov(age_months ~ cohort, data = metadata))
+
+# Does sequencing depth, if available, correlate with age?
+if ("sequencing_depth" %in% names(metadata)) {
+  cor.test(metadata$age_months, metadata$sequencing_depth, method = "spearman")
+}
+```
+
+## Your turn
+
+Run a one-line model testing whether age differs by feeding status.
+
+```{r}
+summary(aov(____ ~ ____, data = metadata))
+```
+
+# 5. Exploratory data analysis: PCoA
+
+```{r}
+feature_matrix <- model_df_filtered |>
+  select(all_of(feature_cols_filtered)) |>
+  as.matrix()
+
+bray <- vegdist(feature_matrix, method = "bray")
+pcoa <- cmdscale(bray, eig = TRUE, k = 2)
+
+ordination_df <- metadata |>
+  mutate(
+    PCoA1 = pcoa$points[, 1],
+    PCoA2 = pcoa$points[, 2]
+  )
+
+ggplot(ordination_df, aes(PCoA1, PCoA2, color = age_months, shape = cohort)) +
+  geom_point(size = 2.5, alpha = 0.85) +
+  labs(
+    title = "PCoA of taxonomic profiles",
+    color = "Age\n(months)"
+  )
+```
+
+# 6. PERMANOVA
+
+```{r}
+adonis2(
+  bray ~ age_months + cohort + feeding_status,
+  data = metadata,
+  permutations = 999
+)
+```
+
+## Your turn
+
+Try a PERMANOVA model that includes `site` instead of `cohort`.
+
+```{r}
+adonis2(
+  bray ~ ____ + ____ + ____,
+  data = metadata,
+  permutations = 999
+)
+```
+
+# 7. Baseline regression model
+
+First, a simple linear model using only metadata.
+
+```{r}
+lm_baseline <- lm(age_months ~ cohort + feeding_status, data = model_df_log)
+summary(lm_baseline)
+```
+
+# 8. Machine-learning regression model
+
+We will use `tidymodels` with a random forest regression model.
+
+```{r}
+age_df <- model_df_log |>
+  select(age_months, cohort, feeding_status, all_of(feature_cols_filtered)) |>
+  drop_na(age_months)
+
+split <- initial_split(age_df, prop = 0.80, strata = cohort)
+train_df <- training(split)
+test_df <- testing(split)
+
+age_recipe <- recipe(age_months ~ ., data = train_df) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors())
+
+rf_model <- rand_forest(
+  trees = 500,
+  mtry = tune(),
+  min_n = tune()
+) |>
+  set_engine("ranger", importance = "permutation") |>
+  set_mode("regression")
+
+rf_wf <- workflow() |>
+  add_recipe(age_recipe) |>
+  add_model(rf_model)
+
+folds <- vfold_cv(train_df, v = 5, strata = cohort)
+
+grid <- grid_regular(
+  mtry(range = c(5, min(50, ncol(train_df) - 1))),
+  min_n(range = c(2, 10)),
+  levels = 3
+)
+
+rf_tuned <- tune_grid(
+  rf_wf,
+  resamples = folds,
+  grid = grid,
+  metrics = metric_set(rmse, rsq, mae)
+)
+
+collect_metrics(rf_tuned)
+```
+
+```{r}
+best_rf <- select_best(rf_tuned, metric = "rmse")
+
+final_wf <- finalize_workflow(rf_wf, best_rf)
+
+final_fit <- fit(final_wf, data = train_df)
+
+preds <- predict(final_fit, test_df) |>
+  bind_cols(test_df |> select(age_months, cohort, feeding_status))
+
+metrics(preds, truth = age_months, estimate = .pred)
+```
+
+# 9. Visualize predictions
+
+```{r}
+ggplot(preds, aes(age_months, .pred, color = cohort)) +
+  geom_point(size = 2.5, alpha = 0.85) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  coord_equal() +
+  labs(
+    title = "Predicted vs observed age",
+    x = "Observed age",
+    y = "Predicted age"
+  )
+```
+
+# 10. Reflection
+
+Answer in plain language:
+
+1. Does the model appear to learn developmental signal or cohort identity?
+2. Which cohorts are easiest or hardest to predict?
+3. Would you trust this model on a new cohort? Why or why not?
+4. What covariates would you add in a manuscript-quality analysis?
