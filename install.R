@@ -9,7 +9,8 @@ install.packages(
         "patchwork", 
         "broom",
         "IRkernel"
-    )
+    ),
+    repos = "https://cloud.r-project.org"
 )
 
-IRkernel::installspec(user = FALSE)
+IRkernel::installspec(user = TRUE)
