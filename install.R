@@ -8,9 +8,14 @@ install.packages(
         "vip", 
         "patchwork", 
         "broom",
-        "IRkernel"
+        "IRkernel",
+        "devtools",
+        "caret",
+        "randomForest"
     ),
     repos = "https://cloud.r-project.org"
 )
 
 IRkernel::installspec(user = TRUE)
+
+devtools::install_github("biobakery/maaslin3")

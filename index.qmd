@@ -1,0 +1,15 @@
+---
+title: "Microbial Community Analysis Workshop"
+format: html
+---
+
+# Microbial Community Analysis from Metagenomic Profiles
+
+This workshop uses interactive jupyter notebooks served via Binder.
+[Open notebooks in Binder](https://mybinder.org/v2/gh/Klepac-Ceraj-Lab/BISC314-1S2026-MBiomeDataAnalysis/main?urlpath=lab/tree/notebooks)
+
+## Notebooks
+
+1. Age prediction regression
+2. Site-of-origin classification
+3. Feeding-status classification
